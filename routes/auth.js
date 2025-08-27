@@ -164,98 +164,162 @@ router.post('/pi-network', async (req, res) => {
     }
 });
 
-// Get current user info - FIXED ROUTE
-router.get('/me', auth, async (req, res) => {
-    try {
-        const user = await User.findById(req.user.id).select('-password');
-        if (!user) {
-            return res.status(404).json({
-                success: false,
-                message: 'User not found'
-            });
-        }
-        
-        res.json({
-            success: true,
-            data: {
-                user: {
-                    id: user._id,
-                    username: user.username,
-                    displayName: user.displayName,
-                    email: user.email,
-                    piNetworkId: user.piNetworkId,
-                    isVerified: user.isVerified,
-                    authProvider: user.authProvider,
-                    createdAt: user.createdAt,
-                    lastLogin: user.lastLogin
-                }
-            }
-        });
-    } catch (error) {
-        console.error('Get user error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error'
-        });
+// Verify Pi Network access token
+async function verifyPiNetworkToken(accessToken, userId) {
+  try {
+    // In development, we'll simulate verification
+    if (process.env.NODE_ENV === 'development') {
+      return true; // Skip verification in development
     }
-});
-
-// Logout endpoint
-router.post('/logout', auth, async (req, res) => {
-    try {
-        res.json({
-            success: true,
-            message: 'Logged out successfully'
-        });
-    } catch (error) {
-        console.error('Logout error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Server error'
-        });
-    }
-});
+    
+    // Production verification with Pi Network API
+    const response = await axios.get(`${process.env.PI_NETWORK_SANDBOX_URL}/me`, {
+      headers: {
+        'Authorization': `Bearer ${accessToken}`
+      }
+    });
+    
+    return response.data && response.data.uid === userId;
+  } catch (error) {
+    console.error('Pi Network token verification failed:', error);
+    return false;
+  }
+}
 
 // Refresh token endpoint
 router.post('/refresh', async (req, res) => {
-    try {
-        const { refreshToken } = req.body;
-        
-        if (!refreshToken) {
-            return res.status(401).json({
-                success: false,
-                message: 'Refresh token required'
-            });
-        }
-        
-        // Verify refresh token
-        const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
-        
-        // Generate new access token
-        const payload = {
-            user: {
-                id: decoded.user.id,
-                piNetworkId: decoded.user.piNetworkId,
-                username: decoded.user.username
-            }
-        };
-        
-        const newAccessToken = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: '7d' });
-        
-        res.json({
-            success: true,
-            data: {
-                accessToken: newAccessToken
-            }
-        });
-        
-    } catch (error) {
-        console.error('Refresh token error:', error);
-        res.status(401).json({
-            success: false,
-            message: 'Invalid refresh token'
-        });
+  try {
+    const { refreshToken } = req.body;
+    
+    if (!refreshToken) {
+      return res.status(401).json({
+        success: false,
+        message: 'Refresh token is required'
+      });
     }
+
+    const decoded = jwt.verify(refreshToken, process.env.JWT_SECRET);
+    const user = await User.findById(decoded.userId);
+    
+    if (!user || !user.isActive) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid refresh token'
+      });
+    }
+
+    const payload = {
+      userId: user._id,
+      piNetworkId: user.piNetworkId,
+      username: user.username
+    };
+
+    const newToken = jwt.sign(payload, process.env.JWT_SECRET, {
+      expiresIn: process.env.JWT_EXPIRES_IN || '7d'
+    });
+
+    const newRefreshToken = jwt.sign(payload, process.env.JWT_SECRET, {
+      expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '30d'
+    });
+
+    res.status(200).json({
+      success: true,
+      data: {
+        accessToken: newToken,
+        refreshToken: newRefreshToken
+      }
+    });
+
+  } catch (error) {
+    res.status(401).json({
+      success: false,
+      message: 'Invalid refresh token'
+    });
+  }
 });
 
+// Get current user
+router.get('/me', authenticateToken, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.userId);
+    
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found'
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      data: {
+        user: {
+          id: user._id,
+          username: user.username,
+          displayName: user.displayName,
+          email: user.email,
+          bio: user.bio,
+          profileImageUrl: user.profileImageUrl,
+          followersCount: user.followersCount,
+          followingCount: user.followingCount,
+          postsCount: user.postsCount,
+          currentPoints: user.currentPoints,
+          piBalance: user.piBalance,
+          piWalletAddress: user.piWalletAddress,
+          isVerified: user.isVerified,
+          joinedAt: user.joinedAt
+        }
+      }
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get user data'
+    });
+  }
+});
+
+// Logout
+router.post('/logout', authenticateToken, async (req, res) => {
+  try {
+    // In a production app, you might want to blacklist the token
+    // For now, we'll just return success
+    res.status(200).json({
+      success: true,
+      message: 'Logged out successfully'
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Logout failed'
+    });
+  }
+});
+
+// Authentication middleware
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      message: 'Access token is required'
+    });
+  }
+
+  jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
+    if (err) {
+      return res.status(403).json({
+        success: false,
+        message: 'Invalid or expired token'
+      });
+    }
+    req.user = user;
+    next();
+  });
+}
+
 module.exports = router;
+module.exports.authenticateToken = authenticateToken;
