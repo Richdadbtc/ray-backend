@@ -4,6 +4,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
+const path = require('path');
 require('dotenv').config();
 
 const authRoutes = require('./routes/auth');
@@ -35,6 +36,14 @@ app.use(morgan('combined'));
 // Body parsing middleware
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Serve static files (for Pi Network validation)
+app.use(express.static(path.join(__dirname, 'public')));
+
+// Serve validation-key.txt directly at root
+app.get('/validation-key.txt', (req, res) => {
+  res.sendFile(path.join(__dirname, 'validation-key.txt'));
+});
 
 // Database connection
 mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/ray-app', {
