@@ -2,14 +2,14 @@ const express = require('express');
 const { body, validationResult } = require('express-validator');
 const User = require('../models/User');
 const Earning = require('../models/Earning');
-const { authenticateToken } = require('../middleware/auth');
+const auth = require('../middleware/auth'); // FIXED: Import default export
 
 const router = express.Router();
 
-// Get user's reward summary
-router.get('/summary', authenticateToken, async (req, res) => {
+// Get user's reward summary - FIXED: Use 'auth' instead of 'authenticateToken'
+router.get('/summary', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.userId)
+    const user = await User.findById(req.user.id) // FIXED: Use req.user.id
       .select('currentPoints piBalance totalPointsEarned piWalletAddress');
     
     if (!user) {
@@ -19,52 +19,29 @@ router.get('/summary', authenticateToken, async (req, res) => {
       });
     }
 
-    // Get today's earnings
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    
-    const todayEarnings = await Earning.aggregate([
-      {
-        $match: {
-          user: user._id,
-          createdAt: { $gte: today },
-          type: { $nin: ['piWithdrawal', 'usdtWithdrawal'] }
-        }
-      },
-      {
-        $group: {
-          _id: null,
-          totalPoints: { $sum: '$points' },
-          totalTransactions: { $sum: 1 }
-        }
-      }
+    // Calculate total earnings
+    const totalEarnings = await Earning.aggregate([
+      { $match: { userId: req.user.id } },
+      { $group: { _id: null, total: { $sum: '$amount' } } }
     ]);
 
-    const todayStats = todayEarnings[0] || { totalPoints: 0, totalTransactions: 0 };
+    const summary = {
+      currentPoints: user.currentPoints || 0,
+      piBalance: user.piBalance || 0,
+      totalPointsEarned: totalEarnings[0]?.total || 0,
+      piWalletAddress: user.piWalletAddress,
+      conversionRate: {
+        pointsToPi: 100, // 100 points = 1 Pi
+        piToUsdt: 35 // 1 Pi = 35 USDT (example rate)
+      }
+    };
 
     res.status(200).json({
       success: true,
-      data: {
-        currentPoints: user.currentPoints,
-        piBalance: user.piBalance,
-        totalPointsEarned: user.totalPointsEarned,
-        piWalletAddress: user.piWalletAddress,
-        todayEarnings: {
-          points: todayStats.totalPoints,
-          transactions: todayStats.totalTransactions
-        },
-        conversionRates: {
-          pointsToPi: 100, // 100 points = 1 Pi
-          pointsToUsdt: 50 // 50 points = 1 USDT
-        },
-        minimumWithdrawal: {
-          points: 100,
-          pi: 1.0,
-          usdt: 2.0
-        }
-      }
+      data: { summary }
     });
   } catch (error) {
+    console.error('Get reward summary error:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to get reward summary'
@@ -73,7 +50,7 @@ router.get('/summary', authenticateToken, async (req, res) => {
 });
 
 // Convert points to Pi
-router.post('/convert-to-pi', authenticateToken, [
+router.post('/convert-to-pi', auth, [
   body('points').isInt({ min: 100 }).withMessage('Minimum 100 points required for conversion')
 ], async (req, res) => {
   try {
@@ -87,9 +64,8 @@ router.post('/convert-to-pi', authenticateToken, [
     }
 
     const { points } = req.body;
-    const piAmount = points / 100; // 100 points = 1 Pi
+    const user = await User.findById(req.user.id);
     
-    const user = await User.findById(req.user.userId);
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -104,35 +80,35 @@ router.post('/convert-to-pi', authenticateToken, [
       });
     }
 
-    // Update user balances
-    await User.findByIdAndUpdate(req.user.userId, {
-      $inc: {
-        currentPoints: -points,
-        piBalance: piAmount
-      }
-    });
+    // Convert points to Pi (100 points = 1 Pi)
+    const piAmount = points / 100;
+    
+    user.currentPoints -= points;
+    user.piBalance = (user.piBalance || 0) + piAmount;
+    await user.save();
 
     // Record the conversion
-    const conversionEarning = new Earning({
-      user: req.user.userId,
-      type: 'bonus',
-      points: -points,
-      piAmount: piAmount,
-      description: `Converted ${points} points to ${piAmount} Pi`
+    const earning = new Earning({
+      userId: req.user.id,
+      type: 'conversion',
+      amount: -points,
+      description: `Converted ${points} points to ${piAmount} Pi`,
+      createdAt: new Date()
     });
-    await conversionEarning.save();
+    await earning.save();
 
     res.status(200).json({
       success: true,
       message: 'Points converted to Pi successfully',
       data: {
-        pointsConverted: points,
+        convertedPoints: points,
         piReceived: piAmount,
-        newPointsBalance: user.currentPoints - points,
-        newPiBalance: user.piBalance + piAmount
+        newPointsBalance: user.currentPoints,
+        newPiBalance: user.piBalance
       }
     });
   } catch (error) {
+    console.error('Convert points to Pi error:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to convert points to Pi'
@@ -140,10 +116,10 @@ router.post('/convert-to-pi', authenticateToken, [
   }
 });
 
-// Withdraw Pi to Pi Network
-router.post('/withdraw-pi', authenticateToken, [
-  body('piAmount').isFloat({ min: 1.0 }).withMessage('Minimum 1.0 Pi required for withdrawal'),
-  body('walletAddress').notEmpty().withMessage('Pi wallet address is required')
+// Withdraw Pi to Pi Network wallet
+router.post('/withdraw-pi', auth, [
+  body('amount').isFloat({ min: 0.01 }).withMessage('Minimum withdrawal amount is 0.01 Pi'),
+  body('piWalletAddress').isString().isLength({ min: 10 }).withMessage('Valid Pi wallet address required')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -155,11 +131,9 @@ router.post('/withdraw-pi', authenticateToken, [
       });
     }
 
-    const { piAmount, walletAddress } = req.body;
-    const transactionFee = 0.01; // 0.01 Pi fee
-    const totalRequired = piAmount + transactionFee;
+    const { amount, piWalletAddress } = req.body;
+    const user = await User.findById(req.user.id);
     
-    const user = await User.findById(req.user.userId);
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -167,52 +141,134 @@ router.post('/withdraw-pi', authenticateToken, [
       });
     }
 
-    if (user.piBalance < totalRequired) {
+    if ((user.piBalance || 0) < amount) {
       return res.status(400).json({
         success: false,
         message: 'Insufficient Pi balance'
       });
     }
 
-    // Simulate Pi Network transaction
-    const transactionId = `pi_tx_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    // In a real implementation, you would integrate with Pi Network's withdrawal API
+    // For now, we'll simulate the withdrawal
     
-    // Update user balance
-    await User.findByIdAndUpdate(req.user.userId, {
-      $inc: { piBalance: -totalRequired },
-      piWalletAddress: walletAddress
-    });
+    user.piBalance -= amount;
+    user.piWalletAddress = piWalletAddress; // Save wallet address for future use
+    await user.save();
 
     // Record the withdrawal
-    const withdrawalEarning = new Earning({
-      user: req.user.userId,
-      type: 'piWithdrawal',
-      points: 0,
-      piAmount: -piAmount,
-      description: `Withdrew ${piAmount} Pi to Pi Network`,
-      transactionId,
-      walletAddress,
-      networkType: 'pi-network',
-      transactionFee,
-      status: 'completed'
+    const earning = new Earning({
+      userId: req.user.id,
+      type: 'withdrawal',
+      amount: -amount,
+      description: `Withdrew ${amount} Pi to wallet ${piWalletAddress}`,
+      createdAt: new Date()
     });
-    await withdrawalEarning.save();
+    await earning.save();
 
     res.status(200).json({
       success: true,
-      message: 'Pi withdrawal successful',
+      message: 'Pi withdrawal initiated successfully',
       data: {
-        transactionId,
-        piWithdrawn: piAmount,
-        transactionFee,
-        walletAddress,
-        newPiBalance: user.piBalance - totalRequired
+        withdrawnAmount: amount,
+        walletAddress: piWalletAddress,
+        newPiBalance: user.piBalance,
+        transactionId: `pi_${Date.now()}_${Math.random().toString(36).substr(2, 9)}` // Mock transaction ID
       }
     });
   } catch (error) {
+    console.error('Withdraw Pi error:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to withdraw Pi'
+    });
+  }
+});
+
+// Withdraw USDT (convert Pi to USDT and withdraw)
+router.post('/withdraw-usdt', auth, [
+  body('piAmount').isFloat({ min: 0.1 }).withMessage('Minimum 0.1 Pi required for USDT withdrawal'),
+  body('usdtWalletAddress').isString().isLength({ min: 10 }).withMessage('Valid USDT wallet address required'),
+  body('network').isIn(['TRC20', 'ERC20', 'BEP20']).withMessage('Network must be TRC20, ERC20, or BEP20')
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Validation failed',
+        errors: errors.array()
+      });
+    }
+
+    const { piAmount, usdtWalletAddress, network } = req.body;
+    const user = await User.findById(req.user.id);
+    
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found'
+      });
+    }
+
+    if ((user.piBalance || 0) < piAmount) {
+      return res.status(400).json({
+        success: false,
+        message: 'Insufficient Pi balance'
+      });
+    }
+
+    // Convert Pi to USDT (example rate: 1 Pi = 35 USDT)
+    const usdtAmount = piAmount * 35;
+    const networkFees = {
+      'TRC20': 1, // 1 USDT fee
+      'ERC20': 5, // 5 USDT fee
+      'BEP20': 0.5 // 0.5 USDT fee
+    };
+    
+    const fee = networkFees[network];
+    const finalUsdtAmount = usdtAmount - fee;
+
+    if (finalUsdtAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Amount too small after deducting network fees'
+      });
+    }
+
+    // In a real implementation, you would integrate with USDT withdrawal services
+    // For now, we'll simulate the withdrawal
+    
+    user.piBalance -= piAmount;
+    await user.save();
+
+    // Record the withdrawal
+    const earning = new Earning({
+      userId: req.user.id,
+      type: 'withdrawal',
+      amount: -piAmount,
+      description: `Withdrew ${piAmount} Pi as ${finalUsdtAmount} USDT to ${network} wallet`,
+      createdAt: new Date()
+    });
+    await earning.save();
+
+    res.status(200).json({
+      success: true,
+      message: 'USDT withdrawal initiated successfully',
+      data: {
+        piAmount: piAmount,
+        usdtAmount: finalUsdtAmount,
+        networkFee: fee,
+        network: network,
+        walletAddress: usdtWalletAddress,
+        newPiBalance: user.piBalance,
+        transactionId: `usdt_${Date.now()}_${Math.random().toString(36).substr(2, 9)}` // Mock transaction ID
+      }
+    });
+  } catch (error) {
+    console.error('Withdraw USDT error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to withdraw USDT'
     });
   }
 });

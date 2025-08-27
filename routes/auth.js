@@ -164,7 +164,7 @@ router.post('/pi-network', async (req, res) => {
     }
 });
 
-// Get current user info
+// Get current user info - FIXED ROUTE
 router.get('/me', auth, async (req, res) => {
     try {
         const user = await User.findById(req.user.id).select('-password');
@@ -196,6 +196,64 @@ router.get('/me', auth, async (req, res) => {
         res.status(500).json({
             success: false,
             message: 'Server error'
+        });
+    }
+});
+
+// Logout endpoint
+router.post('/logout', auth, async (req, res) => {
+    try {
+        res.json({
+            success: true,
+            message: 'Logged out successfully'
+        });
+    } catch (error) {
+        console.error('Logout error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Server error'
+        });
+    }
+});
+
+// Refresh token endpoint
+router.post('/refresh', async (req, res) => {
+    try {
+        const { refreshToken } = req.body;
+        
+        if (!refreshToken) {
+            return res.status(401).json({
+                success: false,
+                message: 'Refresh token required'
+            });
+        }
+        
+        // Verify refresh token
+        const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
+        
+        // Generate new access token
+        const payload = {
+            user: {
+                id: decoded.user.id,
+                piNetworkId: decoded.user.piNetworkId,
+                username: decoded.user.username
+            }
+        };
+        
+        const newAccessToken = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: '7d' });
+        
+        res.json({
+            success: true,
+            data: {
+                accessToken: newAccessToken
+            }
+        });
+        
+    } catch (error) {
+        console.error('Refresh token error:', error);
+        res.status(401).json({
+            success: false,
+            message: 'Invalid refresh token'
         });
     }
 });

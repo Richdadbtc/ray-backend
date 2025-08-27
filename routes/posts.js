@@ -4,7 +4,7 @@ const { body, validationResult } = require('express-validator');
 const Post = require('../models/Post');
 const User = require('../models/User');
 const Earning = require('../models/Earning');
-const { authenticateToken } = require('../middleware/auth');
+const auth = require('../middleware/auth'); // FIXED: Import default export
 
 const router = express.Router();
 
@@ -24,8 +24,8 @@ const upload = multer({
   }
 });
 
-// Get feed posts
-router.get('/feed', authenticateToken, async (req, res) => {
+// Get feed posts - FIXED: Use 'auth' instead of 'authenticateToken'
+router.get('/feed', auth, async (req, res) => {
   try {
     const { page = 1, limit = 20 } = req.query;
     const skip = (page - 1) * limit;
@@ -41,12 +41,15 @@ router.get('/feed', authenticateToken, async (req, res) => {
       data: {
         posts,
         pagination: {
-          currentPage: parseInt(page),
-          hasNext: posts.length === parseInt(limit)
+          page: parseInt(page),
+          limit: parseInt(limit),
+          total: await Post.countDocuments({ isActive: true }),
+          pages: Math.ceil(await Post.countDocuments({ isActive: true }) / limit)
         }
       }
     });
   } catch (error) {
+    console.error('Get feed error:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to get feed posts'
@@ -58,7 +61,7 @@ router.get('/feed', authenticateToken, async (req, res) => {
 router.get('/:postId', async (req, res) => {
   try {
     const post = await Post.findOne({ 
-      _id: req.params.postId,
+      _id: req.params.postId, 
       isActive: true 
     }).populate('author', 'username displayName profileImageUrl isVerified');
 
@@ -69,16 +72,12 @@ router.get('/:postId', async (req, res) => {
       });
     }
 
-    // Increment view count
-    await Post.findByIdAndUpdate(req.params.postId, {
-      $inc: { viewsCount: 1 }
-    });
-
     res.status(200).json({
       success: true,
       data: { post }
     });
   } catch (error) {
+    console.error('Get post error:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to get post'
@@ -87,9 +86,9 @@ router.get('/:postId', async (req, res) => {
 });
 
 // Create new post
-router.post('/', authenticateToken, upload.single('media'), [
-  body('caption').isLength({ min: 1, max: 2200 }).withMessage('Caption must be 1-2200 characters'),
-  body('mediaType').isIn(['image', 'video']).withMessage('Media type must be image or video')
+router.post('/', auth, upload.array('media', 5), [
+  body('content').isLength({ min: 1, max: 2000 }).withMessage('Content must be 1-2000 characters'),
+  body('hashtags').optional().isArray().withMessage('Hashtags must be an array')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -101,59 +100,37 @@ router.post('/', authenticateToken, upload.single('media'), [
       });
     }
 
-    if (!req.file) {
-      return res.status(400).json({
-        success: false,
-        message: 'Media file is required'
-      });
-    }
+    const { content, hashtags = [] } = req.body;
+    const mediaFiles = req.files || [];
 
-    const { caption, mediaType } = req.body;
-    
-    // In production, upload to Cloudinary or similar service
-    // For now, we'll simulate the upload
-    const mediaUrl = `https://example.com/media/${Date.now()}_${req.file.originalname}`;
-    const thumbnailUrl = mediaType === 'video' ? `${mediaUrl}_thumb.jpg` : null;
-
-    // Extract hashtags and mentions
-    const hashtags = extractHashtags(caption);
-    const mentions = await extractMentions(caption);
+    // Process media files (in a real app, you'd upload to cloud storage)
+    const mediaUrls = mediaFiles.map(file => ({
+      type: file.mimetype.startsWith('image/') ? 'image' : 'video',
+      url: `data:${file.mimetype};base64,${file.buffer.toString('base64')}`, // For demo
+      size: file.size
+    }));
 
     const post = new Post({
-      author: req.user.userId,
-      caption,
-      mediaUrl,
-      mediaType,
-      thumbnailUrl,
-      hashtags,
-      mentions
+      author: req.user.id,
+      content,
+      mediaUrls,
+      hashtags: hashtags.filter(tag => tag && tag.trim()),
+      createdAt: new Date()
     });
 
     await post.save();
     await post.populate('author', 'username displayName profileImageUrl isVerified');
 
-    // Update user's post count
-    await User.findByIdAndUpdate(req.user.userId, {
-      $inc: { postsCount: 1 }
+    // Award points for creating content
+    const earning = new Earning({
+      userId: req.user.id,
+      type: 'content_creation',
+      amount: 5,
+      description: 'Created a new post',
+      relatedId: post._id,
+      createdAt: new Date()
     });
-
-    // Award points for posting
-    const uploadEarning = new Earning({
-      user: req.user.userId,
-      type: 'upload',
-      points: 10,
-      description: 'Posted new content',
-      relatedPost: post._id
-    });
-    await uploadEarning.save();
-
-    // Update user points
-    await User.findByIdAndUpdate(req.user.userId, {
-      $inc: { 
-        currentPoints: 10,
-        totalPointsEarned: 10
-      }
-    });
+    await earning.save();
 
     res.status(201).json({
       success: true,
@@ -161,6 +138,7 @@ router.post('/', authenticateToken, upload.single('media'), [
       data: { post }
     });
   } catch (error) {
+    console.error('Create post error:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to create post'
@@ -168,10 +146,14 @@ router.post('/', authenticateToken, upload.single('media'), [
   }
 });
 
-// Like/Unlike post
-router.post('/:postId/like', authenticateToken, async (req, res) => {
+// Like post
+router.post('/:postId/like', auth, async (req, res) => {
   try {
-    const post = await Post.findById(req.params.postId);
+    const post = await Post.findOne({ 
+      _id: req.params.postId, 
+      isActive: true 
+    });
+
     if (!post) {
       return res.status(404).json({
         success: false,
@@ -179,47 +161,57 @@ router.post('/:postId/like', authenticateToken, async (req, res) => {
       });
     }
 
-    // Check if user already liked this post (you'd need a separate Likes collection for this)
-    // For simplicity, we'll just increment the count and award points
-    
-    await Post.findByIdAndUpdate(req.params.postId, {
-      $inc: { likesCount: 1 }
-    });
+    const userId = req.user.id;
+    const isLiked = post.likes.includes(userId);
 
-    // Award points for liking
-    const likeEarning = new Earning({
-      user: req.user.userId,
-      type: 'like',
-      points: 1,
-      description: 'Liked a post',
-      relatedPost: post._id
-    });
-    await likeEarning.save();
+    if (isLiked) {
+      // Unlike
+      post.likes = post.likes.filter(id => id.toString() !== userId);
+      post.likesCount = Math.max(0, post.likesCount - 1);
+    } else {
+      // Like
+      post.likes.push(userId);
+      post.likesCount += 1;
 
-    // Update user points
-    await User.findByIdAndUpdate(req.user.userId, {
-      $inc: { 
-        currentPoints: 1,
-        totalPointsEarned: 1
-      }
-    });
+      // Award points for engagement
+      const earning = new Earning({
+        userId: userId,
+        type: 'engagement',
+        amount: 1,
+        description: 'Liked a post',
+        relatedId: post._id,
+        createdAt: new Date()
+      });
+      await earning.save();
+    }
+
+    await post.save();
 
     res.status(200).json({
       success: true,
-      message: 'Post liked successfully'
+      message: isLiked ? 'Post unliked' : 'Post liked',
+      data: {
+        liked: !isLiked,
+        likesCount: post.likesCount
+      }
     });
   } catch (error) {
+    console.error('Like post error:', error);
     res.status(500).json({
       success: false,
-      message: 'Failed to like post'
+      message: 'Failed to like/unlike post'
     });
   }
 });
 
 // Share post
-router.post('/:postId/share', authenticateToken, async (req, res) => {
+router.post('/:postId/share', auth, async (req, res) => {
   try {
-    const post = await Post.findById(req.params.postId);
+    const post = await Post.findOne({ 
+      _id: req.params.postId, 
+      isActive: true 
+    });
+
     if (!post) {
       return res.status(404).json({
         success: false,
@@ -227,33 +219,37 @@ router.post('/:postId/share', authenticateToken, async (req, res) => {
       });
     }
 
-    await Post.findByIdAndUpdate(req.params.postId, {
-      $inc: { sharesCount: 1 }
-    });
+    const userId = req.user.id;
+    
+    // Check if already shared by this user
+    const alreadyShared = post.shares.includes(userId);
+    
+    if (!alreadyShared) {
+      post.shares.push(userId);
+      post.sharesCount += 1;
+      await post.save();
 
-    // Award points for sharing
-    const shareEarning = new Earning({
-      user: req.user.userId,
-      type: 'share',
-      points: 2,
-      description: 'Shared a post',
-      relatedPost: post._id
-    });
-    await shareEarning.save();
-
-    // Update user points
-    await User.findByIdAndUpdate(req.user.userId, {
-      $inc: { 
-        currentPoints: 2,
-        totalPointsEarned: 2
-      }
-    });
+      // Award points for sharing
+      const earning = new Earning({
+        userId: userId,
+        type: 'engagement',
+        amount: 3,
+        description: 'Shared a post',
+        relatedId: post._id,
+        createdAt: new Date()
+      });
+      await earning.save();
+    }
 
     res.status(200).json({
       success: true,
-      message: 'Post shared successfully'
+      message: 'Post shared successfully',
+      data: {
+        sharesCount: post.sharesCount
+      }
     });
   } catch (error) {
+    console.error('Share post error:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to share post'
@@ -261,25 +257,70 @@ router.post('/:postId/share', authenticateToken, async (req, res) => {
   }
 });
 
-// Helper functions
-function extractHashtags(text) {
-  const hashtagRegex = /#[\w]+/g;
-  const matches = text.match(hashtagRegex);
-  return matches ? matches.map(tag => tag.slice(1).toLowerCase()) : [];
-}
+// Add comment to post
+router.post('/:postId/comment', auth, [
+  body('content').isLength({ min: 1, max: 500 }).withMessage('Comment must be 1-500 characters')
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Validation failed',
+        errors: errors.array()
+      });
+    }
 
-async function extractMentions(text) {
-  const mentionRegex = /@[\w]+/g;
-  const matches = text.match(mentionRegex);
-  if (!matches) return [];
-  
-  const usernames = matches.map(mention => mention.slice(1));
-  const users = await User.find({ 
-    username: { $in: usernames },
-    isActive: true 
-  }).select('_id');
-  
-  return users.map(user => user._id);
-}
+    const post = await Post.findOne({ 
+      _id: req.params.postId, 
+      isActive: true 
+    });
+
+    if (!post) {
+      return res.status(404).json({
+        success: false,
+        message: 'Post not found'
+      });
+    }
+
+    const comment = {
+      author: req.user.id,
+      content: req.body.content,
+      createdAt: new Date()
+    };
+
+    post.comments.push(comment);
+    post.commentsCount += 1;
+    await post.save();
+
+    // Award points for commenting
+    const earning = new Earning({
+      userId: req.user.id,
+      type: 'engagement',
+      amount: 2,
+      description: 'Commented on a post',
+      relatedId: post._id,
+      createdAt: new Date()
+    });
+    await earning.save();
+
+    await post.populate('comments.author', 'username displayName profileImageUrl');
+
+    res.status(201).json({
+      success: true,
+      message: 'Comment added successfully',
+      data: {
+        comment: post.comments[post.comments.length - 1],
+        commentsCount: post.commentsCount
+      }
+    });
+  } catch (error) {
+    console.error('Add comment error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to add comment'
+    });
+  }
+});
 
 module.exports = router;
